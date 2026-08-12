@@ -18,7 +18,12 @@ import { closeDb, db } from '../db/client.js';
 import { orders } from '../db/schema.js';
 import { env } from '../env.js';
 import { FORWARD_TRANSITIONS, ORDER_STATUSES, type OrderStatus } from '../lib/state-machine.js';
-import type { OrderDTO, OrderWithHistoryDTO, Paginated } from '../types/api.js';
+import type {
+  OrderDTO,
+  OrderStatsDTO,
+  OrderWithHistoryDTO,
+  Paginated,
+} from '../types/api.js';
 
 const TEST_MARKER = 'ZZTEST';
 
@@ -31,16 +36,23 @@ const validOrder = () => ({
   packageWeightKg: 3.25,
 });
 
-function authHeaders(): Record<string, string> {
-  return { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` };
-}
-
 const json = { 'Content-Type': 'application/json' };
 
+function authHeaders(): Record<string, string> {
+  return { ...json, Authorization: `Bearer ${token}` };
+}
+
+/**
+ * Every `/orders` route is staff-only, so the happy path always carries a
+ * token. Requests that deliberately omit it call `app.request` directly.
+ */
+async function api(path: string, init: RequestInit = {}): Promise<Response> {
+  return app.request(path, { ...init, headers: { ...authHeaders(), ...(init.headers ?? {}) } });
+}
+
 async function createOrder(overrides: Record<string, unknown> = {}): Promise<OrderDTO> {
-  const res = await app.request('/orders', {
+  const res = await api('/orders', {
     method: 'POST',
-    headers: json,
     body: JSON.stringify({ ...validOrder(), ...overrides }),
   });
   expect(res.status).toBe(201);
@@ -85,7 +97,7 @@ afterAll(async () => {
 });
 
 describe('GET /health', () => {
-  it('reports ok', async () => {
+  it('reports ok without a token', async () => {
     const res = await app.request('/health');
     expect(res.status).toBe(200);
     expect(await res.json()).toMatchObject({ ok: true });
@@ -100,6 +112,57 @@ describe('unmatched routes', () => {
   });
 });
 
+describe('auth guard on /orders', () => {
+  const anonymous: Array<[string, RequestInit]> = [
+    ['GET /orders', { method: 'GET' }],
+    ['GET /orders/stats', { method: 'GET' }],
+    ['POST /orders', { method: 'POST', headers: json, body: '{}' }],
+    ['DELETE /orders/:id', { method: 'DELETE' }],
+  ];
+
+  it.each(anonymous)('401s on %s without a token', async (label, init) => {
+    const path =
+      label === 'DELETE /orders/:id' ? '/orders/11111111-1111-4111-8111-111111111111'
+      : label === 'GET /orders/stats' ? '/orders/stats'
+      : '/orders';
+    const res = await app.request(path, init);
+    expect(res.status).toBe(401);
+    expect(await res.json()).toMatchObject({ error: { code: 'UNAUTHORIZED' } });
+  });
+
+  it('401s on a token signed with the wrong secret', async () => {
+    const forged = await sign(
+      { sub: 'x', email: 'x', name: 'x', exp: Math.floor(Date.now() / 1000) + 60 },
+      'a-completely-different-secret',
+    );
+    const res = await app.request('/orders', {
+      headers: { Authorization: `Bearer ${forged}` },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it('401s on an expired token', async () => {
+    const expired = await sign(
+      {
+        sub: '00000000-0000-4000-8000-000000000000',
+        email: 'test@onway.test',
+        name: 'Test Runner',
+        exp: Math.floor(Date.now() / 1000) - 60,
+      },
+      env.JWT_SECRET,
+    );
+    const res = await app.request('/orders', {
+      headers: { Authorization: `Bearer ${expired}` },
+    });
+    expect(res.status).toBe(401);
+  });
+
+  it('leaves the unauthenticated smoke-test surface open', async () => {
+    expect((await app.request('/health')).status).toBe(200);
+    expect((await app.request('/meta/statuses')).status).toBe(200);
+  });
+});
+
 describe('POST /orders', () => {
   it('creates an order in `pending` with a server-generated tracking number', async () => {
     const order = await createOrder();
@@ -111,7 +174,7 @@ describe('POST /orders', () => {
 
   it('opens the audit trail with a `pending` history row', async () => {
     const order = await createOrder();
-    const res = await app.request(`/orders/${order.id}`);
+    const res = await api(`/orders/${order.id}`);
     const body = (await res.json()) as OrderWithHistoryDTO;
     expect(body.statusHistory).toHaveLength(1);
     expect(body.statusHistory[0]?.status).toBe('pending');
@@ -124,11 +187,7 @@ describe('POST /orders', () => {
 
   it('rejects a missing required field with a 400 and field-level details', async () => {
     const { customerName: _omitted, ...rest } = validOrder();
-    const res = await app.request('/orders', {
-      method: 'POST',
-      headers: json,
-      body: JSON.stringify(rest),
-    });
+    const res = await api('/orders', { method: 'POST', body: JSON.stringify(rest) });
     expect(res.status).toBe(400);
     const body = (await res.json()) as { error: { code: string; details: unknown } };
     expect(body.error.code).toBe('VALIDATION_ERROR');
@@ -136,9 +195,8 @@ describe('POST /orders', () => {
   });
 
   it('rejects a non-positive package weight', async () => {
-    const res = await app.request('/orders', {
+    const res = await api('/orders', {
       method: 'POST',
-      headers: json,
       body: JSON.stringify({ ...validOrder(), packageWeightKg: 0 }),
     });
     expect(res.status).toBe(400);
@@ -148,7 +206,7 @@ describe('POST /orders', () => {
 describe('GET /orders', () => {
   it('returns data plus pagination metadata', async () => {
     await createOrder();
-    const res = await app.request('/orders?page=1&limit=5');
+    const res = await api('/orders?page=1&limit=5');
     expect(res.status).toBe(200);
     const body = (await res.json()) as Paginated<OrderDTO>;
     expect(body.data.length).toBeLessThanOrEqual(5);
@@ -157,76 +215,76 @@ describe('GET /orders', () => {
   });
 
   it('filters by status', async () => {
-    const res = await app.request('/orders?status=delivered&limit=100');
+    const res = await api('/orders?status=delivered&limit=100');
     const body = (await res.json()) as Paginated<OrderDTO>;
     expect(body.data.every((o) => o.status === 'delivered')).toBe(true);
   });
 
   it('rejects an unknown status value', async () => {
-    const res = await app.request('/orders?status=teleported');
+    const res = await api('/orders?status=teleported');
     expect(res.status).toBe(400);
   });
 
   it('caps limit at 100', async () => {
-    const res = await app.request('/orders?limit=500');
+    const res = await api('/orders?limit=500');
     expect(res.status).toBe(400);
   });
 
   it('includes cancelled orders by default', async () => {
     const order = await createOrder();
-    await app.request(`/orders/${order.id}`, { method: 'DELETE' });
-    const res = await app.request('/orders?status=cancelled&limit=100');
+    await api(`/orders/${order.id}`, { method: 'DELETE' });
+    const res = await api('/orders?status=cancelled&limit=100');
     const body = (await res.json()) as Paginated<OrderDTO>;
     expect(body.data.some((o) => o.id === order.id)).toBe(true);
   });
 });
 
+describe('GET /orders/stats', () => {
+  it('is matched as a static path, not as /orders/:id', async () => {
+    const res = await api('/orders/stats');
+    expect(res.status).toBe(200);
+  });
+
+  it('zero-fills every status and every day in the window', async () => {
+    const res = await api('/orders/stats?days=7');
+    const body = (await res.json()) as OrderStatsDTO;
+
+    expect(body.windowDays).toBe(7);
+    expect(body.daily).toHaveLength(7);
+    expect(body.daily.map((d) => d.date)).toEqual([...body.daily.map((d) => d.date)].sort());
+    expect(body.byStatus.map((s) => s.status)).toEqual([...ORDER_STATUSES]);
+    expect(body.byStatus.every((s) => Number.isInteger(s.count))).toBe(true);
+  });
+
+  it('counts a newly created order into the totals and today\'s bucket', async () => {
+    const before = (await (await api('/orders/stats')).json()) as OrderStatsDTO;
+    await createOrder();
+    const after = (await (await api('/orders/stats')).json()) as OrderStatsDTO;
+
+    expect(after.totals.all).toBe(before.totals.all + 1);
+    expect(after.totals.active).toBe(before.totals.active + 1);
+
+    const today = new Date().toISOString().slice(0, 10);
+    const bucket = (s: OrderStatsDTO) => s.daily.find((d) => d.date === today)?.created ?? 0;
+    expect(bucket(after)).toBe(bucket(before) + 1);
+  });
+
+  it('rejects a window outside 1..90', async () => {
+    expect((await api('/orders/stats?days=0')).status).toBe(400);
+    expect((await api('/orders/stats?days=365')).status).toBe(400);
+  });
+});
+
 describe('GET /orders/:id', () => {
   it('404s for a well-formed id that does not exist', async () => {
-    const res = await app.request('/orders/11111111-1111-4111-8111-111111111111');
+    const res = await api('/orders/11111111-1111-4111-8111-111111111111');
     expect(res.status).toBe(404);
     expect(await res.json()).toMatchObject({ error: { code: 'NOT_FOUND' } });
   });
 
   it('400s for an id that is not a UUID', async () => {
-    const res = await app.request('/orders/not-a-uuid');
+    const res = await api('/orders/not-a-uuid');
     expect(res.status).toBe(400);
-  });
-});
-
-describe('PATCH /orders/:id/status — auth (bonus, DESIGN.md §11)', () => {
-  it('401s without a token', async () => {
-    const order = await createOrder();
-    const res = await patchStatus(order.id, 'picked_up', false);
-    expect(res.status).toBe(401);
-    expect(await res.json()).toMatchObject({ error: { code: 'UNAUTHORIZED' } });
-  });
-
-  it('401s with a token signed by the wrong secret', async () => {
-    const forged = await sign(
-      { sub: 'x', email: 'x', name: 'x', exp: Math.floor(Date.now() / 1000) + 60 },
-      'a-completely-different-secret',
-    );
-    const order = await createOrder();
-    const res = await app.request(`/orders/${order.id}/status`, {
-      method: 'PATCH',
-      headers: { ...json, Authorization: `Bearer ${forged}` },
-      body: JSON.stringify({ status: 'picked_up' }),
-    });
-    expect(res.status).toBe(401);
-  });
-
-  it('leaves reads and creates public', async () => {
-    expect((await app.request('/orders?limit=1')).status).toBe(200);
-    expect(
-      (
-        await app.request('/orders', {
-          method: 'POST',
-          headers: json,
-          body: JSON.stringify(validOrder()),
-        })
-      ).status,
-    ).toBe(201);
   });
 });
 
@@ -245,7 +303,7 @@ describe('PATCH /orders/:id/status — state machine', () => {
     const order = await createOrder();
     await advanceTo(order.id, 'out_for_delivery');
 
-    const res = await app.request(`/orders/${order.id}`);
+    const res = await api(`/orders/${order.id}`);
     const body = (await res.json()) as OrderWithHistoryDTO;
     expect(body.statusHistory.map((h) => h.status)).toEqual([
       'pending',
@@ -277,7 +335,7 @@ describe('PATCH /orders/:id/status — state machine', () => {
     expect(await res.json()).toMatchObject({ error: { code: 'VALIDATION_ERROR' } });
 
     // ...and the order is untouched.
-    const after = (await (await app.request(`/orders/${order.id}`)).json()) as OrderDTO;
+    const after = (await (await api(`/orders/${order.id}`)).json()) as OrderDTO;
     expect(after.status).toBe('pending');
   });
 
@@ -332,7 +390,7 @@ describe('DELETE /orders/:id — soft delete + cancel', () => {
     const order = await createOrder();
     await advanceTo(order.id, 'in_transit');
 
-    const res = await app.request(`/orders/${order.id}`, { method: 'DELETE' });
+    const res = await api(`/orders/${order.id}`, { method: 'DELETE' });
     expect(res.status).toBe(200);
 
     const body = (await res.json()) as OrderWithHistoryDTO;
@@ -346,12 +404,19 @@ describe('DELETE /orders/:id — soft delete + cancel', () => {
     ]);
 
     // Still readable — soft delete, not a hard delete.
-    expect((await app.request(`/orders/${order.id}`)).status).toBe(200);
+    expect((await api(`/orders/${order.id}`)).status).toBe(200);
+  });
+
+  it('records who cancelled it', async () => {
+    const order = await createOrder();
+    const res = await api(`/orders/${order.id}`, { method: 'DELETE' });
+    const body = (await res.json()) as OrderWithHistoryDTO;
+    expect(body.statusHistory.at(-1)?.note).toBe('Cancelled by Test Runner');
   });
 
   it('cancels straight from pending', async () => {
     const order = await createOrder();
-    const res = await app.request(`/orders/${order.id}`, { method: 'DELETE' });
+    const res = await api(`/orders/${order.id}`, { method: 'DELETE' });
     expect(res.status).toBe(200);
     expect(((await res.json()) as OrderDTO).status).toBe('cancelled');
   });
@@ -359,27 +424,25 @@ describe('DELETE /orders/:id — soft delete + cancel', () => {
   it('409s when the order is already delivered', async () => {
     const order = await createOrder();
     await advanceTo(order.id, 'delivered');
-    const res = await app.request(`/orders/${order.id}`, { method: 'DELETE' });
+    const res = await api(`/orders/${order.id}`, { method: 'DELETE' });
     expect(res.status).toBe(409);
     expect(await res.json()).toMatchObject({ error: { code: 'CONFLICT' } });
   });
 
   it('409s on a second cancel', async () => {
     const order = await createOrder();
-    await app.request(`/orders/${order.id}`, { method: 'DELETE' });
-    expect((await app.request(`/orders/${order.id}`, { method: 'DELETE' })).status).toBe(409);
+    await api(`/orders/${order.id}`, { method: 'DELETE' });
+    expect((await api(`/orders/${order.id}`, { method: 'DELETE' })).status).toBe(409);
   });
 
   it('404s for an unknown order', async () => {
-    const res = await app.request('/orders/11111111-1111-4111-8111-111111111111', {
-      method: 'DELETE',
-    });
+    const res = await api('/orders/11111111-1111-4111-8111-111111111111', { method: 'DELETE' });
     expect(res.status).toBe(404);
   });
 
   it('blocks further status changes once cancelled', async () => {
     const order = await createOrder();
-    await app.request(`/orders/${order.id}`, { method: 'DELETE' });
+    await api(`/orders/${order.id}`, { method: 'DELETE' });
     expect((await patchStatus(order.id, 'picked_up')).status).toBe(404);
   });
 });
@@ -404,7 +467,7 @@ describe('POST /auth/login', () => {
     expect(res.status).toBe(400);
   });
 
-  it('issues a token that the protected route accepts', async () => {
+  it('issues a token that the protected routes accept', async () => {
     const res = await app.request('/auth/login', {
       method: 'POST',
       headers: json,
@@ -414,7 +477,8 @@ describe('POST /auth/login', () => {
       }),
     });
 
-    // Skipped rather than failed if the demo account has not been seeded.
+    // Skipped rather than failed if the account has not been provisioned yet
+    // (`npm run db:staff`).
     if (res.status === 401) return;
 
     expect(res.status).toBe(200);
@@ -428,5 +492,17 @@ describe('POST /auth/login', () => {
       body: JSON.stringify({ status: 'picked_up' }),
     });
     expect(patched.status).toBe(200);
+  });
+});
+
+describe('GET /auth/me', () => {
+  it('echoes the token claims back', async () => {
+    const res = await app.request('/auth/me', { headers: authHeaders() });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ email: 'test@onway.test', name: 'Test Runner' });
+  });
+
+  it('401s without a token', async () => {
+    expect((await app.request('/auth/me')).status).toBe(401);
   });
 });

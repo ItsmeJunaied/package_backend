@@ -1,4 +1,4 @@
-import { and, asc, count, desc, eq, ilike } from 'drizzle-orm';
+import { and, asc, count, desc, eq, gte, ilike, sql } from 'drizzle-orm';
 
 import type { DB } from '../db/client.js';
 import {
@@ -14,12 +14,15 @@ import {
   canCancel,
   canTransition,
   FORWARD_TRANSITIONS,
+  ORDER_STATUSES,
+  PIPELINE,
   type OrderStatus,
   type PatchableStatus,
 } from '../lib/state-machine.js';
 import { generateTrackingNumber } from '../lib/tracking.js';
 import type {
   OrderDTO,
+  OrderStatsDTO,
   OrderWithHistoryDTO,
   Paginated,
   StatusHistoryEntryDTO,
@@ -203,6 +206,148 @@ export async function transitionStatus(
   });
 
   return getWithHistory(db, updated.id);
+}
+
+/** The statuses that represent outstanding work — everything before `delivered`. */
+const ACTIVE_STATUSES: readonly OrderStatus[] = PIPELINE.filter((s) => s !== 'delivered');
+
+/** `YYYY-MM-DD` in UTC, matching what `date_trunc(... at time zone 'UTC')` returns. */
+function utcDayKey(date: Date): string {
+  return date.toISOString().slice(0, 10);
+}
+
+/**
+ * GET /orders/stats
+ *
+ * Six aggregate queries fired in parallel, none of which returns a row per
+ * order. `date_trunc`/`count` do the work in Postgres; this function only
+ * zero-fills the gaps, because a bar chart with missing days is a lying chart.
+ *
+ * Not part of the original brief — the brief's dashboard is the orders table.
+ * It exists because "show visualizations" needs numbers the list endpoint
+ * cannot give you without downloading the table (noted in README).
+ */
+export async function stats(db: DB, windowDays: number): Promise<OrderStatsDTO> {
+  const today = new Date();
+  const since = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate()));
+  since.setUTCDate(since.getUTCDate() - (windowDays - 1));
+
+  const createdDay = sql<string>`to_char(date_trunc('day', ${orders.createdAt} at time zone 'UTC'), 'YYYY-MM-DD')`;
+  const changedDay = sql<string>`to_char(date_trunc('day', ${statusHistory.changedAt} at time zone 'UTC'), 'YYYY-MM-DD')`;
+
+  const [statusRows, courierRows, createdRows, deliveredRows, weightRows, durationRows, activity] =
+    await Promise.all([
+      db.select({ status: orders.status, count: count() }).from(orders).groupBy(orders.status),
+
+      db
+        .select({ courierName: orders.courierName, status: orders.status, count: count() })
+        .from(orders)
+        .groupBy(orders.courierName, orders.status),
+
+      db
+        .select({ day: createdDay, count: count() })
+        .from(orders)
+        .where(gte(orders.createdAt, since))
+        .groupBy(createdDay),
+
+      db
+        .select({ day: changedDay, count: count() })
+        .from(statusHistory)
+        .where(and(eq(statusHistory.status, 'delivered'), gte(statusHistory.changedAt, since)))
+        .groupBy(changedDay),
+
+      // ::float8 so postgres.js hands back a number — `sum(numeric)` arrives as
+      // a string otherwise, and JSON.stringify would ship "12.50" to the client.
+      db
+        .select({ total: sql<number>`coalesce(sum(${orders.packageWeightKg}), 0)::float8` })
+        .from(orders),
+
+      db
+        .select({
+          avgHours: sql<
+            number | null
+          >`avg(extract(epoch from (${statusHistory.changedAt} - ${orders.createdAt})) / 3600.0)::float8`,
+        })
+        .from(statusHistory)
+        .innerJoin(orders, eq(orders.id, statusHistory.orderId))
+        .where(eq(statusHistory.status, 'delivered')),
+
+      db
+        .select({
+          id: statusHistory.id,
+          orderId: statusHistory.orderId,
+          trackingNumber: orders.trackingNumber,
+          customerName: orders.customerName,
+          status: statusHistory.status,
+          changedAt: statusHistory.changedAt,
+          note: statusHistory.note,
+        })
+        .from(statusHistory)
+        .innerJoin(orders, eq(orders.id, statusHistory.orderId))
+        .orderBy(desc(statusHistory.changedAt), desc(statusHistory.id))
+        .limit(8),
+    ]);
+
+  const counts = new Map(statusRows.map((r) => [r.status as OrderStatus, r.count]));
+  const byStatus = ORDER_STATUSES.map((status) => ({ status, count: counts.get(status) ?? 0 }));
+
+  const all = statusRows.reduce((sum, r) => sum + r.count, 0);
+  const delivered = counts.get('delivered') ?? 0;
+  const cancelled = counts.get('cancelled') ?? 0;
+  const active = ACTIVE_STATUSES.reduce((sum, s) => sum + (counts.get(s) ?? 0), 0);
+  const settled = delivered + cancelled;
+
+  const couriers = new Map<string, { active: number; delivered: number; cancelled: number }>();
+  for (const row of courierRows) {
+    const name = row.courierName ?? 'Unassigned';
+    const bucket = couriers.get(name) ?? { active: 0, delivered: 0, cancelled: 0 };
+    const status = row.status as OrderStatus;
+    if (status === 'delivered') bucket.delivered += row.count;
+    else if (status === 'cancelled') bucket.cancelled += row.count;
+    else bucket.active += row.count;
+    couriers.set(name, bucket);
+  }
+
+  const byCourier = [...couriers.entries()]
+    .map(([courierName, b]) => ({ courierName, ...b, total: b.active + b.delivered + b.cancelled }))
+    .sort((a, b) => b.total - a.total || a.courierName.localeCompare(b.courierName));
+
+  const createdByDay = new Map(createdRows.map((r) => [r.day, r.count]));
+  const deliveredByDay = new Map(deliveredRows.map((r) => [r.day, r.count]));
+
+  const daily = Array.from({ length: windowDays }, (_, i) => {
+    const day = new Date(since);
+    day.setUTCDate(day.getUTCDate() + i);
+    const date = utcDayKey(day);
+    return {
+      date,
+      created: createdByDay.get(date) ?? 0,
+      delivered: deliveredByDay.get(date) ?? 0,
+    };
+  });
+
+  return {
+    generatedAt: new Date().toISOString(),
+    windowDays,
+    totals: {
+      all,
+      active,
+      delivered,
+      cancelled,
+      totalWeightKg: Math.round((weightRows[0]?.total ?? 0) * 100) / 100,
+      completionRate: settled === 0 ? null : delivered / settled,
+      avgHoursToDeliver:
+        durationRows[0]?.avgHours == null ? null : Math.round(durationRows[0].avgHours * 10) / 10,
+    },
+    byStatus,
+    byCourier,
+    daily,
+    recentActivity: activity.map((row) => ({
+      ...row,
+      status: row.status as OrderStatus,
+      changedAt: row.changedAt.toISOString(),
+    })),
+  };
 }
 
 /**

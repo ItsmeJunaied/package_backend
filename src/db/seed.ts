@@ -126,11 +126,11 @@ async function main(): Promise<void> {
     console.log(`[seed] removed ${previous.length} existing order(s)`);
   }
 
-  console.log('[seed] creating demo staff account');
+  console.log('[seed] creating staff account');
   await db.delete(staff).where(eq(staff.email, env.SEED_STAFF_EMAIL.toLowerCase()));
   await db.insert(staff).values({
     email: env.SEED_STAFF_EMAIL.toLowerCase(),
-    name: 'Ops Dispatcher',
+    name: env.SEED_STAFF_NAME,
     passwordHash: await hashPassword(env.SEED_STAFF_PASSWORD),
   });
 

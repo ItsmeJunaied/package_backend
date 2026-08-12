@@ -139,6 +139,11 @@ export const idParamSchema = z.object({
   id: z.string().uuid('Order id must be a UUID'),
 });
 
+/** How far back the dashboard's daily volume chart looks. */
+export const statsQuerySchema = z.object({
+  days: z.coerce.number().int().min(1).max(90).default(14),
+});
+
 export const loginSchema = z.object({
   email: z.string().email(),
   password: z.string().min(1),
@@ -150,3 +155,4 @@ export type StatusHistoryRow = typeof statusHistory.$inferSelect;
 export type StaffRow = typeof staff.$inferSelect;
 export type CreateOrderInput = z.infer<typeof insertOrderSchema>;
 export type ListOrdersQuery = z.infer<typeof listOrdersQuerySchema>;
+export type StatsQuery = z.infer<typeof statsQuerySchema>;

@@ -28,9 +28,15 @@ const envSchema = z.object({
   JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
   JWT_EXPIRES_IN_SECONDS: z.coerce.number().int().positive().default(60 * 60 * 8),
 
-  /** Demo staff account created by `npm run db:seed`. */
-  SEED_STAFF_EMAIL: z.string().email().default('dispatcher@onway.test'),
-  SEED_STAFF_PASSWORD: z.string().min(8).default('onway-demo-2026'),
+  /**
+   * The single staff account. Created by `npm run db:seed` and by the
+   * idempotent `npm run db:staff`. There is no sign-up route — the only way an
+   * account comes into existence is one of those two commands, which is what
+   * "sign-in only" means here (DESIGN.md §11).
+   */
+  SEED_STAFF_EMAIL: z.string().email().default('admin@oneway.com'),
+  SEED_STAFF_PASSWORD: z.string().min(8).default('Defaulr@oneway'),
+  SEED_STAFF_NAME: z.string().min(1).default('Onway Admin'),
 });
 
 const parsed = envSchema.safeParse(process.env);
